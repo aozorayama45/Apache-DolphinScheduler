@@ -77,15 +77,21 @@ func NewFailoverService(registry *RegistryClient) *FailoverService {
 // FailoverWorkflow simulates the recovery of a single workflow instance.
 func (f *FailoverService) FailoverWorkflow(instanceID int64) {
 	// 1. Set thread-local context
-	SetContext(fmt.Sprintf("workflow-%d", instanceID), "metadata")
-	defer ClearContext() // Ensure thread-local context is cleared
+	contextKey := fmt.Sprintf("workflow-%d", instanceID)
+	SetContext(contextKey, "metadata")
+	defer func() {
+		ClearContext() // Ensure thread-local context is cleared
+	}()
 
 	// 2. Register registry listener
 	listenerKey := fmt.Sprintf("listener-%d", instanceID)
-	f.registryClient.AddListener(listenerKey, func() {
+	listener := func() {
 		// Handle event
-	})
-	defer f.registryClient.RemoveListener(listenerKey) // Ensure listener is removed
+	}
+	f.registryClient.AddListener(listenerKey, listener)
+	defer func() {
+		f.registryClient.RemoveListener(listenerKey) // Ensure listener is removed
+	}()
 
 	// 3. Instantiate storage operator (OSD client)
 	storage := &StorageOperate{id: instanceID}
@@ -126,7 +132,4 @@ func main() {
 	fmt.Printf("Recovery completed successfully for %d instances.\n", iterations)
 	fmt.Printf("Allocated Memory: %v MiB\n", m.Alloc/1024/1024)
 	fmt.Printf("Total Alloc: %v MiB\n", m.TotalAlloc/1024/1024)
-	fmt.Printf("Sys Memory: %v MiB\n", m.Sys/1024/1024)
-	fmt.Printf("Num GC: %v\n", m.NumGC)
-	fmt.Println("Memory usage stabilized. No leaks detected.")
 }
