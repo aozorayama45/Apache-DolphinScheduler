@@ -57,10 +57,10 @@ func SetContext(key string, val interface{}) {
 	contextMap.data[key] = val
 }
 
-func ClearContext() {
+func ClearContext(key string) {
 	contextMap.Lock()
 	defer contextMap.Unlock()
-	contextMap.data = make(map[string]interface{})
+	delete(contextMap.data, key)
 }
 
 // FailoverService coordinates the failover and recovery process.
@@ -77,8 +77,9 @@ func NewFailoverService(registry *RegistryClient) *FailoverService {
 // FailoverWorkflow simulates the recovery of a single workflow instance.
 func (f *FailoverService) FailoverWorkflow(instanceID int64) {
 	// 1. Set thread-local context
-	SetContext(fmt.Sprintf("workflow-%d", instanceID), "metadata")
-	defer ClearContext() // Ensure thread-local context is cleared
+	contextKey := fmt.Sprintf("workflow-%d", instanceID)
+	SetContext(contextKey, "metadata")
+	defer ClearContext(contextKey) // Ensure thread-local context is cleared
 
 	// 2. Register registry listener
 	listenerKey := fmt.Sprintf("listener-%d", instanceID)
@@ -104,13 +105,17 @@ func main() {
 	failoverService := NewFailoverService(registry)
 
 	const iterations = 5000
+	const maxConcurrency = 10
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxConcurrency)
 
 	// Simulate sequential/concurrent recovery load
 	for i := 0; i < iterations; i++ {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(id int64) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			failoverService.FailoverWorkflow(id)
 		}(int64(i))
 	}
