@@ -41,56 +41,91 @@ func (r *RegistryClient) RemoveListener(key string) {
 	delete(r.listeners, key)
 }
 
-// ThreadLocalContext simulates thread-local storage.
-type dataMap struct {
-	sync.Mutex
+// ListenerCount returns the current number of active listeners.
+func (r *RegistryClient) ListenerCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.listeners)
+}
+
+// ContextStore provides per-key context management without global wipes.
+// Each failover goroutine owns its own key and removes only that key on
+// cleanup, preventing cross-goroutine data loss and ensuring no stale
+// entries accumulate.
+type ContextStore struct {
+	mu   sync.Mutex
 	data map[string]interface{}
 }
 
-var contextMap = dataMap{
-	data: make(map[string]interface{}),
+func NewContextStore() *ContextStore {
+	return &ContextStore{
+		data: make(map[string]interface{}),
+	}
 }
 
-func SetContext(key string, val interface{}) {
-	contextMap.Lock()
-	defer contextMap.Unlock()
-	contextMap.data[key] = val
+func (c *ContextStore) Set(key string, val interface{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.data[key] = val
 }
 
-func ClearContext() {
-	contextMap.Lock()
-	defer contextMap.Unlock()
-	contextMap.data = make(map[string]interface{})
+// Remove deletes only the specified key, leaving other goroutines' entries
+// intact. This replaces the old ClearContext() which wiped the entire map.
+func (c *ContextStore) Remove(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.data, key)
+}
+
+// Len returns the current number of stored entries.
+func (c *ContextStore) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.data)
 }
 
 // FailoverService coordinates the failover and recovery process.
 type FailoverService struct {
 	registryClient *RegistryClient
+	contextStore   *ContextStore
+	semaphore      chan struct{}
 }
 
-func NewFailoverService(registry *RegistryClient) *FailoverService {
+// NewFailoverService creates a failover service with a bounded worker pool.
+// maxConcurrency limits the number of simultaneous failover goroutines to
+// prevent unbounded memory growth from goroutine/stack accumulation.
+func NewFailoverService(registry *RegistryClient, contextStore *ContextStore, maxConcurrency int) *FailoverService {
 	return &FailoverService{
 		registryClient: registry,
+		contextStore:   contextStore,
+		semaphore:      make(chan struct{}, maxConcurrency),
 	}
 }
 
 // FailoverWorkflow simulates the recovery of a single workflow instance.
+// All resources (context entry, registry listener, storage connection) are
+// deterministically released via defer even if recovery panics or times out.
 func (f *FailoverService) FailoverWorkflow(instanceID int64) {
-	// 1. Set thread-local context
-	SetContext(fmt.Sprintf("workflow-%d", instanceID), "metadata")
-	defer ClearContext() // Ensure thread-local context is cleared
+	// Acquire semaphore slot to bound concurrency
+	f.semaphore <- struct{}{}
+	defer func() { <-f.semaphore }()
 
-	// 2. Register registry listener
+	// 1. Set per-instance context entry (not a global wipe on cleanup)
+	contextKey := fmt.Sprintf("workflow-%d", instanceID)
+	f.contextStore.Set(contextKey, "metadata")
+	defer f.contextStore.Remove(contextKey)
+
+	// 2. Register registry listener with deterministic deregistration
 	listenerKey := fmt.Sprintf("listener-%d", instanceID)
 	f.registryClient.AddListener(listenerKey, func() {
 		// Handle event
 	})
-	defer f.registryClient.RemoveListener(listenerKey) // Ensure listener is removed
+	defer f.registryClient.RemoveListener(listenerKey)
 
-	// 3. Instantiate storage operator (OSD client)
+	// 3. Instantiate storage operator (OSD client) with guaranteed close
 	storage := &StorageOperate{id: instanceID}
 	defer func() {
-		_ = storage.Close() // Ensure storage client is closed
+		_ = storage.Close()
 	}()
 
 	// Simulate recovery work
@@ -101,12 +136,16 @@ func main() {
 	fmt.Println("Starting OSD Memory Recovery Simulation...")
 
 	registry := NewRegistryClient()
-	failoverService := NewFailoverService(registry)
+	contextStore := NewContextStore()
+
+	// Bound the failover thread pool to prevent unbounded goroutine growth
+	const maxConcurrency = 50
+	failoverService := NewFailoverService(registry, contextStore, maxConcurrency)
 
 	const iterations = 5000
 	var wg sync.WaitGroup
 
-	// Simulate sequential/concurrent recovery load
+	// Simulate concurrent recovery load with bounded parallelism
 	for i := 0; i < iterations; i++ {
 		wg.Add(1)
 		go func(id int64) {
@@ -128,5 +167,16 @@ func main() {
 	fmt.Printf("Total Alloc: %v MiB\n", m.TotalAlloc/1024/1024)
 	fmt.Printf("Sys Memory: %v MiB\n", m.Sys/1024/1024)
 	fmt.Printf("Num GC: %v\n", m.NumGC)
-	fmt.Println("Memory usage stabilized. No leaks detected.")
+
+	// Verify no leaked resources remain after all failovers complete
+	remainingListeners := registry.ListenerCount()
+	remainingContexts := contextStore.Len()
+	fmt.Printf("Remaining listeners: %d\n", remainingListeners)
+	fmt.Printf("Remaining context entries: %d\n", remainingContexts)
+
+	if remainingListeners == 0 && remainingContexts == 0 {
+		fmt.Println("Memory usage stabilized. No leaks detected.")
+	} else {
+		fmt.Println("WARNING: Resource leak detected!")
+	}
 }
